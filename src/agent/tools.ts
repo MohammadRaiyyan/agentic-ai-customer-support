@@ -3,6 +3,7 @@ import { defineTool } from "./tool";
 import { db } from "../db";
 import { orders } from "../db/schema";
 import { and, eq } from "drizzle-orm";
+import { retrieve } from "../rag/retrieve";
 
 export const listOrders = defineTool({
   name: "list_orders",
@@ -37,4 +38,16 @@ export const getOrder = defineTool({
   },
 });
 
-export const supportTools = [listOrders, getOrder];
+export const searchKnowledgeBase = defineTool({
+  name: "search_knowledge_base",
+  description:
+    "Search policy documents (returns, refunds, shipping, warranty). Use before any policy answer.",
+  schema: z.object({
+    query: z.string().describe("A short, specific search query"),
+  }),
+  async execute({ query }) {
+    return retrieve(query);
+  },
+});
+
+export const supportTools = [listOrders, getOrder,searchKnowledgeBase];
