@@ -59,8 +59,10 @@ async function executeToolCall(
   tools: Tool[],
   ctx: ToolContext,
 ) {
+
   const tool = tools.find((t) => t.name === call.name);
   if (!tool) return { error: `Unknown tool "${call.name}"` };
+  console.log(`Calling tool "${tool.name}" for arg "${JSON.stringify(call.args)}"`)
   const parsed = tool.schema.safeParse(call.args ?? {});
   if (!parsed.success) return { error: z.prettifyError(parsed.error) };
   try {

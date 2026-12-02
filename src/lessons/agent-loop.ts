@@ -7,8 +7,8 @@ const result = await runAgentLoop({
       role: "user",
       parts: [
         {
-          // text: "Which orders have not arrived, and what did I spend in total?",
-          text: "Tell me about my order ORD-2001"
+          text: "Which orders have not arrived, and what did I spend in total?",
+          // text: "Tell me about my order ORD-2001"
         },
       ],
     },
