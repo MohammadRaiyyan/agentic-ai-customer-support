@@ -13,7 +13,10 @@
     "lesson:3": "tsx src/lessons/tool-calling.ts",
     "lesson:4": "tsx src/lessons/agent-loop.ts",
     "lesson:6": "tsx src/lessons/rag.ts",
-    "lesson:7": "tsx src/lessons/guardrails.ts"
+    "lesson:7": "tsx src/lessons/guardrails.ts",
+    "solution:dev": "tsx watch solution/src/server.ts",
+    "solution:lesson:9": "tsx solution/src/lessons/09-streaming.ts",
+    "solution:lesson:10": "tsx solution/src/lessons/10-multi-model.ts"
   },
   "type": "module",
   "dependencies": {

@@ -3,7 +3,8 @@ import type { Content } from '@google/genai';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db';
 import { agentSteps, approvals, conversations } from '../db/schema';
-import { checkInput, checkOutput } from './guardrails';
+import { MODELS } from '../gemini';
+import { checkInput, checkOutput, guardedStream } from './guardrails';
 import { executeToolCall, runAgentLoop, toResponsePart } from './harness';
 import { getOrCreateConversation, loadHistory, saveMessages } from './memory';
 import { supportTools } from './tools';
@@ -40,8 +41,14 @@ const tracer = (runId: string, conversationId: string) => async (kind: string, p
   await db.insert(agentSteps).values({ runId, conversationId, kind, payload });
 };
 
+/** Optional live updates while the run is in progress. Leave empty for a plain request/response. */
+export interface StreamHandlers {
+  onText?: (delta: string) => void;
+  onStatus?: (status: string) => void;
+}
+
 /** A customer sends a message. */
-export async function chat(input: ChatInput): Promise<ChatResult> {
+export async function chat(input: ChatInput, stream: StreamHandlers = {}): Promise<ChatResult> {
   const runId = randomUUID();
   const conversationId = await getOrCreateConversation(input.conversationId, input.customerEmail);
   const trace = tracer(runId, conversationId);
@@ -64,7 +71,11 @@ export async function chat(input: ChatInput): Promise<ChatResult> {
   const userTurn: Content = { role: 'user', parts: [{ text: input.message }] };
   const history = [...(await loadHistory(conversationId)), userTurn];
 
-  return runAndPersist({ runId, conversationId, customerEmail: input.customerEmail, history, unsaved: [userTurn] });
+  // Multi-model routing: easy messages go to the fast model, hard ones to the stronger one.
+  const models = verdict.complexity === 'simple' ? [MODELS.fast, MODELS.agent] : [MODELS.agent, MODELS.fallback];
+  await trace('route', { complexity: verdict.complexity, models });
+
+  return runAndPersist({ runId, conversationId, customerEmail: input.customerEmail, history, unsaved: [userTurn], models, stream });
 }
 
 /** A human reviewer approves or rejects a parked tool call. The run then resumes where it stopped. */
@@ -102,10 +113,14 @@ interface RunInput {
   history: Content[];
   /** Turns in `history` that are not in Postgres yet. */
   unsaved: Content[];
+  models?: string[];
+  stream?: StreamHandlers;
 }
 
-async function runAndPersist({ runId, conversationId, customerEmail, history, unsaved }: RunInput): Promise<ChatResult> {
+async function runAndPersist({ runId, conversationId, customerEmail, history, unsaved, models, stream = {} }: RunInput): Promise<ChatResult> {
   const trace = tracer(runId, conversationId);
+  // Streamed text passes through the output guardrail sentence by sentence.
+  const guarded = stream.onText ? guardedStream(customerEmail, stream.onText) : undefined;
 
   // 3. The agent loop.
   const result = await runAgentLoop({
@@ -113,8 +128,14 @@ async function runAndPersist({ runId, conversationId, customerEmail, history, un
     systemInstruction: systemInstruction(customerEmail),
     tools: supportTools,
     ctx: { customerEmail },
-    onEvent: ({ kind, ...payload }) => trace(kind, payload),
+    models,
+    onText: guarded?.push,
+    onEvent: async ({ kind, ...payload }) => {
+      if (kind === 'tool_call' && 'name' in payload) stream.onStatus?.(`Using ${payload.name}`);
+      await trace(kind, payload);
+    },
   });
+  guarded?.flush();
 
   // 5. Memory out. Saving the history IS saving the run: that is what makes pause and resume possible.
   await saveMessages(conversationId, [...unsaved, ...result.newMessages]);

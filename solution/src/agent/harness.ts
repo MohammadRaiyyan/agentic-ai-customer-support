@@ -1,6 +1,7 @@
 import type { Content, FunctionCall, Part } from '@google/genai';
 import { z } from 'zod';
-import { ai, MODEL } from '../gemini';
+import { MODELS } from '../gemini';
+import { generate } from '../llm';
 import { toDeclaration, type Tool, type ToolContext } from './tool';
 
 /**
@@ -17,7 +18,7 @@ import { toDeclaration, type Tool, type ToolContext } from './tool';
 export type StopReason = 'final_answer' | 'max_steps' | 'awaiting_approval';
 
 export type TraceEvent =
-  | { kind: 'model_call'; step: number; totalTokens?: number }
+  | { kind: 'model_call'; step: number; model: string; totalTokens?: number }
   | { kind: 'tool_call'; step: number; name: string; args: unknown }
   | { kind: 'tool_result'; step: number; name: string; response: unknown }
   | { kind: 'approval_requested'; step: number; name: string; args: unknown }
@@ -32,6 +33,10 @@ export interface RunOptions {
   /** Budget guardrail: a confused model must not loop (and bill you) forever. */
   maxSteps?: number;
   onEvent?: (event: TraceEvent) => void | Promise<void>;
+  /** Models to use, in order of preference. Defaults to the agent model, then the fallback. */
+  models?: string[];
+  /** Streaming: receives the reply text piece by piece while the model writes it. */
+  onText?: (delta: string) => void;
 }
 
 /** A tool call the harness refused to run on its own. */
@@ -66,29 +71,30 @@ export async function runAgentLoop(opts: RunOptions): Promise<RunResult> {
 
   for (let step = 1; step <= maxSteps; step++) {
     // 1. THINK: send the full history plus the tool menu. The model is stateless.
-    const response = await ai.models.generateContent({
-      model: MODEL,
+    const response = await generate({
       contents: history,
+      models: opts.models ?? [MODELS.agent, MODELS.fallback],
+      onText: opts.onText,
       config: {
         systemInstruction: opts.systemInstruction,
         tools: tools.length ? [{ functionDeclarations: tools.map(toDeclaration) }] : undefined,
       },
     });
-    await emit({ kind: 'model_call', step, totalTokens: response.usageMetadata?.totalTokenCount });
+    await emit({ kind: 'model_call', step, model: response.model, totalTokens: response.totalTokens });
 
     // Keep the model's turn exactly as returned. Its parts can carry thought signatures
     // that Gemini needs to see again on the next request.
-    const modelTurn = response.candidates?.[0]?.content;
-    if (!modelTurn?.parts?.length) {
+    if (!response.content) {
       const text = 'Sorry, I could not produce an answer for that.';
+      opts.onText?.(text);
       append({ role: 'model', parts: [{ text }] });
       return finish(step, 'final_answer', text);
     }
-    append(modelTurn);
+    append(response.content);
 
     // 2. DECIDE: no tool calls means the model considers the task finished.
-    const calls = response.functionCalls ?? [];
-    if (calls.length === 0) return finish(step, 'final_answer', response.text ?? '');
+    const calls = response.functionCalls;
+    if (calls.length === 0) return finish(step, 'final_answer', response.text);
 
     // 3. ACT: run each requested tool, unless it needs a human first.
     const completedParts: Part[] = [];
@@ -118,6 +124,7 @@ export async function runAgentLoop(opts: RunOptions): Promise<RunResult> {
   }
 
   const text = 'I could not finish this within my step limit. A human teammate will follow up.';
+  opts.onText?.(text);
   append({ role: 'model', parts: [{ text }] });
   return finish(maxSteps, 'max_steps', text);
 }
@@ -140,10 +147,21 @@ export async function executeToolCall(call: FunctionCall, tools: Tool[], ctx: To
   if (!parsed.success) return { error: `Invalid arguments: ${z.prettifyError(parsed.error)}` };
 
   try {
-    return { output: await tool.execute(parsed.data, ctx) };
+    return { output: capSize(await tool.execute(parsed.data, ctx)) };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Token budget: a tool result is re-sent to the model on every later step, so one
+ * huge result is paid for many times. Cap it and tell the model it was cut.
+ */
+const MAX_TOOL_OUTPUT_CHARS = 6000;
+function capSize(output: unknown): unknown {
+  const json = JSON.stringify(output) ?? '';
+  if (json.length <= MAX_TOOL_OUTPUT_CHARS) return output;
+  return { truncated: true, note: 'Result was too large and was cut. Ask a narrower question.', preview: json.slice(0, MAX_TOOL_OUTPUT_CHARS) };
 }
 
 async function needsApproval(call: FunctionCall, tools: Tool[], ctx: ToolContext): Promise<boolean> {

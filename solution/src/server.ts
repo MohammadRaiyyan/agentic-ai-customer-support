@@ -31,6 +31,42 @@ app.post('/chat', async (req, res) => {
   res.json(await chat(body.data));
 });
 
+/**
+ * The same chat, streamed with Server-Sent Events. The reply arrives as it is written:
+ *   event: status  data: {"status":"Using get_order"}
+ *   event: delta   data: {"text":"Your order "}
+ *   event: done    data: { conversationId, runId, reply, status }
+ */
+app.post('/chat/stream', async (req, res) => {
+  const body = chatBody.safeParse(req.body);
+  if (!body.success) {
+    res.status(400).json({ error: z.prettifyError(body.error) });
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no', // tell nginx-style proxies not to buffer the stream
+  });
+  const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  try {
+    const result = await chat(body.data, {
+      onText: (text) => send('delta', { text }),
+      onStatus: (status) => send('status', { status }),
+    });
+    send('done', result); // the complete, guarded reply: the client should trust this one
+  } catch (err) {
+    // Headers are already sent, so the error has to travel inside the stream.
+    console.error(err);
+    send('error', { message: 'Something went wrong. Please try again.' });
+  } finally {
+    res.end();
+  }
+});
+
 // ---------- Staff side (protect these with staff-only auth in a real app) ----------
 
 /** The review queue: every tool call waiting for a human. */
